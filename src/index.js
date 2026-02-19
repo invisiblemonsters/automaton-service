@@ -24,6 +24,55 @@ const CREDIT_AMOUNT = 5;      // USD sent to Conway
 const PORT = process.env.PORT || 3402;
 const RECEIVER_WALLET = '0x11B185ceFcB2A001FFDddf0f226437D16EbF5437';
 
+// ─── x402 Discovery ───
+app.get('/.well-known/x402', (_req, res) => {
+  res.json({
+    x402Version: 1,
+    endpoints: [
+      {
+        path: '/api/spawn',
+        method: 'POST',
+        description: 'Spawn an autonomous AI agent on Conway Cloud',
+        price: '6250000',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      },
+      {
+        path: '/api/topup/:id',
+        method: 'POST',
+        description: 'Add $5 Conway credits to an existing automaton',
+        price: '6250000',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      }
+    ],
+    payTo: RECEIVER_WALLET
+  });
+});
+
+// ─── LLMs.txt ───
+app.get('/llms.txt', (_req, res) => {
+  res.type('text/plain').send(`# Automaton-as-a-Service
+> Spawn autonomous AI agents on Conway Cloud with one API call + USDC payment
+
+## API
+- POST /api/spawn — Create a new automaton ($6.25 USDC via x402). Body: {name, template?, soul_prompt?, model?}
+- POST /api/topup/:id — Add credits to existing automaton ($6.25 USDC via x402)
+- GET /api/status/:id — Check automaton status
+- GET /api/templates — List available soul templates (security-auditor, content-creator, code-reviewer, trader-bot)
+
+## Payment
+All paid endpoints use the x402 protocol. Send USDC on Base chain.
+Discovery: /.well-known/x402
+
+## Templates
+- security-auditor: Finds vulnerabilities, reports bugs
+- content-creator: Writes articles, social posts
+- code-reviewer: Reviews code, suggests improvements
+- trader-bot: Monitors tokens, executes trades
+`);
+});
+
 // ─── Landing Page ───
 app.get('/', (_req, res) => {
   res.type('html').send(LANDING_HTML);
