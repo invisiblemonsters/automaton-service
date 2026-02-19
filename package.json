@@ -1,0 +1,22 @@
+{
+  "name": "automaton-service",
+  "version": "1.0.0",
+  "description": "Automaton-as-a-Service: Spawn Conway automatons via API with x402 USDC payments",
+  "type": "module",
+  "main": "src/index.js",
+  "scripts": {
+    "start": "node src/index.js",
+    "dev": "node --watch src/index.js",
+    "test": "node src/test.js"
+  },
+  "keywords": ["conway", "automaton", "x402", "usdc", "base", "ai-agent"],
+  "dependencies": {
+    "express": "^4.21.0",
+    "viem": "^2.21.0",
+    "siwe": "^2.3.2",
+    "uuid": "^10.0.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
