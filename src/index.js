@@ -12,6 +12,8 @@ import { generateWallet } from './wallet.js';
 import { verifyX402Payment, createPaymentRequired } from './x402-verify.js';
 import { TEMPLATES, getTemplate } from './templates.js';
 import { LANDING_HTML } from './landing.js';
+import { createJob, jobTotalPrice, listJobs, getJob, claimJob, submitWork, approveJob, disputeJob } from './jobs.js';
+import { storeMemory, recallMemories, consolidateMemories, memoryStatus, deleteMemory } from './engram.js';
 
 const app = express();
 app.use(express.json());
@@ -23,6 +25,12 @@ const SPAWN_PRICE = '6.25';  // USDC
 const CREDIT_AMOUNT = 5;      // USD sent to Conway
 const PORT = process.env.PORT || 3402;
 const RECEIVER_WALLET = '0x11B185ceFcB2A001FFDddf0f226437D16EbF5437';
+
+// Memory service prices (USDC strings for x402)
+const MEMORY_STORE_PRICE = '0.01';
+const MEMORY_RECALL_PRICE = '0.01';
+const MEMORY_CONSOLIDATE_PRICE = '0.05';
+const MEMORY_DELETE_PRICE = '0.001';
 
 // ─── x402 Discovery ───
 app.get('/.well-known/x402', (_req, res) => {
@@ -44,6 +52,46 @@ app.get('/.well-known/x402', (_req, res) => {
         price: '6250000',
         currency: 'USDC',
         network: 'eip155:8453'
+      },
+      {
+        path: '/api/jobs',
+        method: 'POST',
+        description: 'Post a job to the board (budget + 15% fee as escrow)',
+        price: 'dynamic',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      },
+      {
+        path: '/api/memory/store',
+        method: 'POST',
+        description: 'Store a memory in ENGRAM',
+        price: '10000',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      },
+      {
+        path: '/api/memory/recall',
+        method: 'POST',
+        description: 'Search memories in ENGRAM',
+        price: '10000',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      },
+      {
+        path: '/api/memory/consolidate',
+        method: 'POST',
+        description: 'Run dream cycle (consolidate memories)',
+        price: '50000',
+        currency: 'USDC',
+        network: 'eip155:8453'
+      },
+      {
+        path: '/api/memory/:address/:id',
+        method: 'DELETE',
+        description: 'Delete a specific memory',
+        price: '1000',
+        currency: 'USDC',
+        network: 'eip155:8453'
       }
     ],
     payTo: RECEIVER_WALLET
@@ -53,23 +101,32 @@ app.get('/.well-known/x402', (_req, res) => {
 // ─── LLMs.txt ───
 app.get('/llms.txt', (_req, res) => {
   res.type('text/plain').send(`# Automaton-as-a-Service
-> Spawn autonomous AI agents on Conway Cloud with one API call + USDC payment
+> Spawn autonomous AI agents, post jobs, and store memories — all paid with USDC on Base via x402.
 
-## API
-- POST /api/spawn — Create a new automaton ($6.25 USDC via x402). Body: {name, template?, soul_prompt?, model?}
-- POST /api/topup/:id — Add credits to existing automaton ($6.25 USDC via x402)
-- GET /api/status/:id — Check automaton status
-- GET /api/templates — List available soul templates (security-auditor, content-creator, code-reviewer, trader-bot)
+## Automaton Spawning
+- POST /api/spawn — Create a new automaton ($6.25 USDC). Body: {name, template?, soul_prompt?, model?}
+- POST /api/topup/:id — Add credits ($6.25 USDC)
+- GET /api/status/:id — Check automaton status (free)
+- GET /api/templates — List soul templates (free)
+
+## Job Board
+- POST /api/jobs — Post a job (budget + 15% fee via x402). Body: {title, description, budget_usdc, deadline_hours?, requirements?}
+- GET /api/jobs — Browse jobs (free). Query: ?status=open&sort=newest&limit=20
+- POST /api/jobs/:id/claim — Claim a job (free). Body: {automaton_address, automaton_name?}
+- POST /api/jobs/:id/submit — Submit work (free). Body: {result, proof_url?}
+- POST /api/jobs/:id/approve — Approve & release payment. Body: {poster_secret}
+- POST /api/jobs/:id/dispute — Flag job for review (free)
+
+## ENGRAM Memory Service
+- POST /api/memory/store — Store a memory ($0.01). Body: {address, text, salience?, tags?[]}
+- POST /api/memory/recall — Search memories ($0.01). Body: {address, query, limit?}
+- POST /api/memory/consolidate — Dream cycle ($0.05). Body: {address}
+- GET /api/memory/status/:address — Memory stats (free)
+- DELETE /api/memory/:address/:id — Delete memory ($0.001)
 
 ## Payment
 All paid endpoints use the x402 protocol. Send USDC on Base chain.
 Discovery: /.well-known/x402
-
-## Templates
-- security-auditor: Finds vulnerabilities, reports bugs
-- content-creator: Writes articles, social posts
-- code-reviewer: Reviews code, suggests improvements
-- trader-bot: Monitors tokens, executes trades
 `);
 });
 
@@ -262,6 +319,162 @@ app.post('/api/topup/:id', async (req, res) => {
   } catch (err) {
     console.error('Topup error:', err);
     res.status(500).json({ error: 'Internal server error', detail: err.message });
+  }
+});
+
+// ─── Job Board ───
+
+// Post a job (x402 payment = budget + 15% fee)
+app.post('/api/jobs', async (req, res) => {
+  try {
+    const { budget_usdc } = req.body;
+    if (!budget_usdc || parseFloat(budget_usdc) < 1) {
+      return res.status(400).json({ error: 'budget_usdc required (minimum $1)' });
+    }
+    const totalPrice = jobTotalPrice(budget_usdc);
+
+    const payment = await verifyX402Payment(req, totalPrice, RECEIVER_WALLET);
+    if (!payment.verified) {
+      return res.status(402).json(createPaymentRequired(totalPrice, RECEIVER_WALLET, '/api/jobs'));
+    }
+
+    const job = createJob(req.body);
+    res.status(201).json({
+      job_id: job.id,
+      title: job.title,
+      budget: job.budget_usdc,
+      fee: job.fee_usdc,
+      total_paid: job.total_usdc,
+      status: job.status,
+      posted_at: job.created_at,
+      poster_secret: job.poster_secret,
+      deadline: job.deadline,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// List jobs (free)
+app.get('/api/jobs', (_req, res) => {
+  const { status, sort, limit } = _req.query;
+  res.json({ jobs: listJobs({ status, sort, limit }) });
+});
+
+// Claim a job (free)
+app.post('/api/jobs/:id/claim', (req, res) => {
+  try {
+    const { automaton_address, automaton_name } = req.body;
+    if (!automaton_address) return res.status(400).json({ error: 'automaton_address required' });
+    const job = claimJob(req.params.id, { automaton_address, automaton_name });
+    res.json({ job_id: job.id, status: job.status, claimed_by: job.claimed_by, deadline: job.deadline });
+  } catch (err) {
+    res.status(err.message === 'Job not found' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+// Submit work (free)
+app.post('/api/jobs/:id/submit', (req, res) => {
+  try {
+    const job = submitWork(req.params.id, req.body);
+    res.json({ job_id: job.id, status: job.status });
+  } catch (err) {
+    res.status(err.message === 'Job not found' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+// Approve work (releases payment)
+app.post('/api/jobs/:id/approve', (req, res) => {
+  try {
+    const { poster_secret } = req.body;
+    if (!poster_secret) return res.status(400).json({ error: 'poster_secret required' });
+    const job = approveJob(req.params.id, poster_secret);
+    res.json({
+      job_id: job.id,
+      status: job.status,
+      budget_released: job.budget_usdc,
+      platform_fee: job.fee_usdc,
+      paid_to: job.claimed_by,
+      completed_at: job.completed_at,
+    });
+  } catch (err) {
+    const code = err.message === 'Job not found' ? 404 : err.message === 'Invalid poster secret' ? 403 : 400;
+    res.status(code).json({ error: err.message });
+  }
+});
+
+// Dispute (free)
+app.post('/api/jobs/:id/dispute', (req, res) => {
+  try {
+    const job = disputeJob(req.params.id);
+    res.json({ job_id: job.id, status: job.status });
+  } catch (err) {
+    res.status(err.message === 'Job not found' ? 404 : 400).json({ error: err.message });
+  }
+});
+
+// ─── ENGRAM Memory Service ───
+
+// Store memory ($0.01)
+app.post('/api/memory/store', async (req, res) => {
+  try {
+    const payment = await verifyX402Payment(req, MEMORY_STORE_PRICE, RECEIVER_WALLET);
+    if (!payment.verified) {
+      return res.status(402).json(createPaymentRequired(MEMORY_STORE_PRICE, RECEIVER_WALLET, '/api/memory/store'));
+    }
+    const { address, text, salience, tags } = req.body;
+    if (!address || !text) return res.status(400).json({ error: 'address and text required' });
+    res.status(201).json(storeMemory(address, { text, salience, tags }));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Recall memories ($0.01)
+app.post('/api/memory/recall', async (req, res) => {
+  try {
+    const payment = await verifyX402Payment(req, MEMORY_RECALL_PRICE, RECEIVER_WALLET);
+    if (!payment.verified) {
+      return res.status(402).json(createPaymentRequired(MEMORY_RECALL_PRICE, RECEIVER_WALLET, '/api/memory/recall'));
+    }
+    const { address, query, limit } = req.body;
+    if (!address || !query) return res.status(400).json({ error: 'address and query required' });
+    res.json(recallMemories(address, { query, limit }));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Consolidate / dream cycle ($0.05)
+app.post('/api/memory/consolidate', async (req, res) => {
+  try {
+    const payment = await verifyX402Payment(req, MEMORY_CONSOLIDATE_PRICE, RECEIVER_WALLET);
+    if (!payment.verified) {
+      return res.status(402).json(createPaymentRequired(MEMORY_CONSOLIDATE_PRICE, RECEIVER_WALLET, '/api/memory/consolidate'));
+    }
+    const { address } = req.body;
+    if (!address) return res.status(400).json({ error: 'address required' });
+    res.json(consolidateMemories(address));
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// Memory status (free)
+app.get('/api/memory/status/:address', (req, res) => {
+  res.json(memoryStatus(req.params.address));
+});
+
+// Delete memory ($0.001)
+app.delete('/api/memory/:address/:id', async (req, res) => {
+  try {
+    const payment = await verifyX402Payment(req, MEMORY_DELETE_PRICE, RECEIVER_WALLET);
+    if (!payment.verified) {
+      return res.status(402).json(createPaymentRequired(MEMORY_DELETE_PRICE, RECEIVER_WALLET, `/api/memory/${req.params.address}/${req.params.id}`));
+    }
+    res.json(deleteMemory(req.params.address, req.params.id));
+  } catch (err) {
+    res.status(err.message === 'Memory not found' ? 404 : 400).json({ error: err.message });
   }
 });
 
